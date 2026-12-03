@@ -31,13 +31,14 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 CIUDAD = "Medell[ií]n"
 INTERVALO_MIN = float(os.environ.get("INTERVALO_MIN", "2.5"))
 DURACION_MIN = float(os.environ.get("DURACION_MIN", "55"))
-RECON = os.environ.get("RECON", "0") == "1"
+RECON = os.environ.get("RECON", "1") == "1"
 URL = "https://agendamiento.dian.gov.co/"
 
 SIN_CUPO = "No se encontraron especialidades"
 RE_TRAMITE = re.compile(r"Solicitud de devoluci", re.I)
 RE_VEHICULO = re.compile(r"veh[ií]culo|h[ií]brido|el[eé]ctrico", re.I)
 RE_HORA = re.compile(r"^\s*\d{1,2}:\d{2}(\s*(a|p)\.?\s*m\.?)?(\s*-\s*\d{1,2}:\d{2}(\s*(a|p)\.?\s*m\.?)?)?\s*$", re.I)
+RE_HORA_INI = re.compile(r"\s*\d{1,2}:\d{2}")
 CARPETA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "salida")
 os.makedirs(CARPETA, exist_ok=True)
 LOG = os.path.join(CARPETA, "dian_monitor.log")
@@ -109,9 +110,6 @@ def push(titulo, mensaje, urgente=True, foto=None):
 
 
 def _ntfy(titulo, mensaje, urgente=True):
-    if not NTFY_TOPIC:
-        log("(sin NTFY_TOPIC: no envío push)")
-        return
     try:
         req = urllib.request.Request(
             f"https://ntfy.sh/{NTFY_TOPIC}",
@@ -201,18 +199,16 @@ def elegir_tramite(tramites, ciudad):
     if con_vehiculo:
         return con_vehiculo[0], True
     otros = [t for t in tramites if re_ciudad.search(t)]
-    return (otros[0], False) if otros else (None, False)
+    return (otros[0], False) if otros else (None, False)   # False = de la ciudad pero NO de vehículos
 
 
 async def seleccionar_tramite(pg, texto):
-    opcion = pg.get_by_text(texto, exact=True).locator("visible=true").first
-    if not await opcion.count():
-        # La lista está cerrada: abre el desplegable que sigue a la etiqueta "Trámite".
-        campo = pg.locator("xpath=//*[normalize-space(text())='Trámite']/following::*[self::div or self::span or self::input][1]")
-        await campo.first.click()
-        await pg.wait_for_timeout(1500)
-    await opcion.wait_for(timeout=20_000)
-    await opcion.click()
+    idx = await pg.evaluate(
+        "(t) => [...document.querySelectorAll('select')].findIndex(s => [...s.options].some(o => o.text.trim() === t))", texto)
+    if idx >= 0:
+        await pg.locator("select").nth(idx).select_option(label=texto, force=True)
+    else:
+        await clic_texto(pg, texto, espera=20_000)
     await esperar_carga(pg)
 
 
@@ -248,11 +244,13 @@ async def completar_desplegables(pg, ciudad):
     for i in range(await selects.count()):
         s = selects.nth(i)
         opciones = [o.strip() for o in await s.evaluate("e => [...e.options].map(o => o.text)")]
+        if any(RE_TRAMITE.search(o) for o in opciones):
+            continue
         validas = [o for o in opciones if o and not re.match(r"^(seleccione|--)", o, re.I)]
         if not validas:
             continue
         preferida = next((o for o in validas if re_ciudad.search(o)), validas[0])
-        await s.select_option(label=preferida)
+        await s.select_option(label=preferida, force=True)
         elegido[f"select{i}"] = preferida
         await esperar_carga(pg)
     # 2) horas mostradas como botones/etiquetas
@@ -287,11 +285,18 @@ async def dejar_listo(pg, tramite, ciudad):
     await esperar_carga(pg, 2500)
     dia = await elegir_primera_fecha(pg)
     extra = await completar_desplegables(pg, ciudad) if dia else {}
+    if dia and any(RE_HORA_INI.match(str(v)) for v in extra.values()):
+        # Pasa al paso de captcha + datos. NO escribe nada ni marca casillas.
+        await clic_texto(pg, "Siguiente", espera=20_000)
+        await esperar_carga(pg, 2000)
+        await pg.get_by_text("Tipo de documento").locator("visible=true").first.wait_for(timeout=60_000)
+        extra["paso"] = "captcha y datos"
     return dia, extra
 
 
 async def en_paso_fecha(pg):
-    return await pg.get_by_text("Ciudad o municipio, sede, fecha y hora").locator("visible=true").count() > 0
+    return (await pg.get_by_text("Ciudad o municipio, sede, fecha y hora").locator("visible=true").count() > 0
+            or await pg.get_by_text("Tipo de documento").locator("visible=true").count() > 0)
 
 
 async def en_inicio(pg):
@@ -299,37 +304,22 @@ async def en_inicio(pg):
             or await pg.get_by_text("Seleccione el tipo de persona").locator("visible=true").count() > 0)
 
 
-
-# ---------------- reconocimiento de la pantalla de datos ----------------
-async def reconocer_pantalla_datos(pg, tramite):
-    """Desde el paso de fecha/hora ya completado: pulsa Siguiente UNA vez y documenta
-    la pantalla siguiente SIN escribir nada. Guarda todo en salida/estructura/."""
+# ---------------- ensayo con otra ciudad (no escribe ni envía nada) ----------------
+async def documentar_paso_final(pg, tramite, dia, extra):
     carpeta = os.path.join(CARPETA, "estructura")
     os.makedirs(carpeta, exist_ok=True)
-    await pg.screenshot(path=os.path.join(carpeta, "1_fecha_hora.png"), full_page=True)
-    texto_fecha = (await pg.evaluate("document.body.innerText")).split("Dirección de Impuestos")[0]
-    with open(os.path.join(carpeta, "1_fecha_hora.txt"), "w", encoding="utf-8") as f:
-        f.write(f"Trámite usado: {tramite}\n\n{texto_fecha}")
-    await clic_texto(pg, "Siguiente", espera=30_000)
-    await esperar_carga(pg, 3000)
-    await pg.screenshot(path=os.path.join(carpeta, "2_datos.png"), full_page=True)
+    foto = os.path.join(carpeta, "paso_final.png")
+    await pg.screenshot(path=foto, full_page=True)
     texto = (await pg.evaluate("document.body.innerText")).split("Dirección de Impuestos")[0]
-    controles = await pg.evaluate(r"""() => {
-        const vis = e => e.offsetParent !== null;
-        const etiqueta = e => { if (e.id) { const l = document.querySelector(`label[for="${e.id}"]`); if (l) return l.innerText.trim(); }
-            const l2 = e.closest('label'); if (l2) return l2.innerText.trim();
-            let p = e.parentElement; for (let i = 0; i < 3 && p; i++, p = p.parentElement) { const t = (p.innerText || '').trim().split('\n')[0]; if (t) return t; } return ''; };
-        return [...document.querySelectorAll('input,select,textarea,button,[role=checkbox],[role=combobox]')].filter(vis).map(e => ({
-            tag: e.tagName, type: e.type || '', name: e.name || '', id: e.id || '', cls: String(e.className).slice(0, 80),
-            placeholder: e.placeholder || '', etiqueta: etiqueta(e).slice(0, 80), texto: (e.innerText || '').trim().slice(0, 60),
-            opciones: e.options ? [...e.options].map(o => o.text).slice(0, 40) : [] })); }""")
-    captcha = await pg.evaluate(r"""() => !![...document.querySelectorAll('iframe')].find(f => /captcha|recaptcha|hcaptcha|turnstile/i.test(f.src))
-        || /captcha|no soy un robot/i.test(document.body.innerText)""")
+    controles = await pg.evaluate(r"""() => [...document.querySelectorAll('input,select,textarea,button')]
+        .filter(e => e.offsetParent !== null).map(e => ({tag: e.tagName, type: e.type || '', name: e.name || '',
+        id: e.id || '', placeholder: e.placeholder || '', texto: (e.innerText || '').trim().slice(0, 60),
+        opciones: e.options ? [...e.options].map(o => o.text).slice(0, 15) : []}))""")
     import json
-    with open(os.path.join(carpeta, "2_datos.json"), "w", encoding="utf-8") as f:
-        json.dump({"tramite": tramite, "captcha": captcha, "texto": texto, "controles": controles}, f, ensure_ascii=False, indent=1)
-    log(f"Reconocimiento guardado: {len(controles)} controles, captcha={captcha}. NO escribí ni envié nada.")
-    return True
+    with open(os.path.join(carpeta, "paso_final.json"), "w", encoding="utf-8") as f:
+        json.dump({"tramite": tramite, "dia": dia, "extra": extra, "texto": texto, "controles": controles},
+                  f, ensure_ascii=False, indent=1)
+    return foto
 
 
 # ---------------- ciclo principal ----------------
@@ -338,7 +328,7 @@ async def main():
     fin = time.time() + DURACION_MIN * 60
     recon_hecho = False
     ultimo_push = 0.0
-    log(f"Vigilante en la nube: {DURACION_MIN:.0f} min, ciudad {CIUDAD}, reconocimiento={'sí' if RECON else 'no'}")
+    log(f"Vigilante en la nube: {DURACION_MIN:.0f} min, ciudad {CIUDAD}, ensayo con otras ciudades={'sí' if RECON else 'no'}")
     async with async_playwright() as p:
         nav = await p.chromium.launch(headless=True)
         n = 0
@@ -352,11 +342,13 @@ async def main():
                 else:
                     tramite, es_vehiculo = elegir_tramite(tramites, CIUDAD)
                     lista = " ; ".join(t[:70] for t in tramites)
-                    if tramite:
+                    if tramite and not es_vehiculo:
+                        log(f"Revisión {n}: Medellín pero NO de vehículos -> {tramite[:90]}. No aviso.")
+                    elif tramite:
                         log(f"Revisión {n}: ¡APARECE MEDELLÍN! {tramite}")
                         if time.time() - ultimo_push > 600:
                             foto = await captura(pg, "medellin")
-                            push("¡Hay cupo DIAN Medellín!" if es_vehiculo else "DIAN Medellín: apareció un trámite",
+                            push("¡Hay cupo DIAN Medellín (vehículos)!",
                                  "Detectado desde la nube. Entra ya a agendamiento.dian.gov.co (o mira la ventana del vigilante en tu Mac).",
                                  foto=foto)
                             ultimo_push = time.time()
@@ -364,14 +356,22 @@ async def main():
                         log(f"Revisión {n}: trámites de otras ciudades -> {lista}")
                         if RECON and not recon_hecho:
                             otro = next((t for t in tramites if RE_VEHICULO.search(t)), tramites[0])
-                            log(f"Reconocimiento con: {otro[:80]}")
+                            log(f"Ensayo con otra ciudad: {otro[:90]}")
+                            recon_hecho = True  # un ensayo por ejecución
                             try:
-                                dia, extra = await dejar_listo(pg, otro, "Cali|Manizales|Bucaramanga|Bogot")
-                                log(f"Fecha/hora elegidas en el ensayo: día {dia}, {extra}")
-                                recon_hecho = await reconocer_pantalla_datos(pg, otro)
+                                dia, extra = await asyncio.wait_for(dejar_listo(pg, otro, "Cali|Bogot|Manizales|Bucaramanga"), 240)
+                                foto = await documentar_paso_final(pg, otro, dia, extra)
+                                ok = extra.get("paso") == "captcha y datos"
+                                log(f"Ensayo {'OK' if ok else 'INCOMPLETO'}: día {dia}, {extra}. No escribí ni envié nada.")
+                                push("Ensayo DIAN " + ("OK ✅" if ok else "incompleto ⚠️"),
+                                     f"Con {otro[:70]}: día {dia}, {extra}. " +
+                                     ("Llegó hasta el captcha sin escribir nada." if ok else "No llegó al captcha."),
+                                     urgente=False, foto=foto)
                             except Exception as e:  # noqa: BLE001
-                                await captura(pg, "error_reconocimiento")
-                                log(f"Reconocimiento incompleto ({type(e).__name__}: {str(e)[:150]}). Captura guardada.")
+                                foto = await captura(pg, "error_ensayo")
+                                log(f"Ensayo FALLÓ ({type(e).__name__}: {str(e)[:150]}).")
+                                push("Ensayo DIAN falló ⚠️", f"Con {otro[:70]}: {type(e).__name__}. Revisaré la captura.",
+                                     urgente=False, foto=foto)
             except Exception as e:  # noqa: BLE001
                 log(f"Revisión {n}: el sitio falló o se reinició ({type(e).__name__}).")
             finally:
