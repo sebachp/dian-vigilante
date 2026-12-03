@@ -10,7 +10,8 @@ Fase 1 (esta versión):
     para construir la fase 2 (agendar sola). Nunca escribe datos ni envía formularios.
 
 Variables de entorno:
-  NTFY_TOPIC    (secreto)  tema de ntfy para los avisos
+  TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (secretos)  avisos por Telegram
+  NTFY_TOPIC    (secreto)  tema de ntfy (respaldo)
   DURACION_MIN  minutos que dura esta ejecución (por defecto 55)
   RECON         "1" para hacer reconocimiento con otras ciudades (por defecto 1)
 """
@@ -30,7 +31,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 CIUDAD = "Medell[ií]n"
 INTERVALO_MIN = float(os.environ.get("INTERVALO_MIN", "2.5"))
 DURACION_MIN = float(os.environ.get("DURACION_MIN", "55"))
-RECON = os.environ.get("RECON", "1") == "1"
+RECON = os.environ.get("RECON", "0") == "1"
 URL = "https://agendamiento.dian.gov.co/"
 
 SIN_CUPO = "No se encontraron especialidades"
@@ -53,7 +54,61 @@ def log(msg):
         pass
 
 
-def push(titulo, mensaje, urgente=True):
+def _config(clave):
+    """Lee una clave de las variables de entorno o de dian_config.txt (CLAVE=valor) junto al script."""
+    v = os.environ.get(clave, "").strip()
+    if v:
+        return v
+    ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dian_config.txt")
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            for linea in f:
+                if "=" in linea:
+                    k, val = linea.split("=", 1)
+                    if k.strip() == clave:
+                        return val.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def telegram(texto, foto=None):
+    token, chat = _config("TELEGRAM_TOKEN"), _config("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        return False
+    import json
+    try:
+        if foto and os.path.exists(foto):
+            limite = "----dianvigilante"
+            with open(foto, "rb") as f:
+                img = f.read()
+            partes = []
+            for k, v in (("chat_id", chat), ("caption", texto[:1000])):
+                partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="photo"; filename="captura.png"\r\n'
+                          f'Content-Type: image/png\r\n\r\n'.encode() + img + b"\r\n")
+            partes.append(f"--{limite}--\r\n".encode())
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=b"".join(partes),
+                                         headers={"Content-Type": f"multipart/form-data; boundary={limite}"})
+        else:
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+                                         data=json.dumps({"chat_id": chat, "text": texto}).encode(),
+                                         headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=20).read()
+        log("Aviso enviado por Telegram.")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"No se pudo enviar por Telegram: {type(e).__name__}")
+        return False
+
+
+def push(titulo, mensaje, urgente=True, foto=None):
+    """Avisa por Telegram (principal) y por ntfy (respaldo)."""
+    telegram(("🚨 " if urgente else "ℹ️ ") + titulo + "\n" + mensaje, foto)
+    _ntfy(titulo, mensaje, urgente)
+
+
+def _ntfy(titulo, mensaje, urgente=True):
     if not NTFY_TOPIC:
         log("(sin NTFY_TOPIC: no envío push)")
         return
@@ -123,12 +178,21 @@ async def hasta_tramites(pg):
     for _ in range(60):  # hasta 2 min
         if await pg.get_by_text(SIN_CUPO).locator("visible=true").count():
             return []
-        tr = await textos_visibles(pg, "Solicitud de devoluci")
+        tr = await opciones_tramite(pg)
         if tr:
             await esperar_carga(pg, 800)
-            return await textos_visibles(pg, "Solicitud de devoluci")
+            return await opciones_tramite(pg)
         await pg.wait_for_timeout(2000)
     raise TimeoutError("No apareció ni el aviso ni la lista de trámites")
+
+
+async def opciones_tramite(pg):
+    """Trámites ofrecidos: están como opciones de un <select> nativo (y, por si acaso, como texto visible)."""
+    ops = await pg.evaluate(
+        "[...document.querySelectorAll('select')].flatMap(s => [...s.options].map(o => o.text.trim()))"
+        ".filter(t => /Solicitud de devoluci/i.test(t))")
+    ops += await textos_visibles(pg, "Solicitud de devoluci")
+    return list(dict.fromkeys(ops))
 
 
 def elegir_tramite(tramites, ciudad):
@@ -291,8 +355,10 @@ async def main():
                     if tramite:
                         log(f"Revisión {n}: ¡APARECE MEDELLÍN! {tramite}")
                         if time.time() - ultimo_push > 600:
+                            foto = await captura(pg, "medellin")
                             push("¡Hay cupo DIAN Medellín!" if es_vehiculo else "DIAN Medellín: apareció un trámite",
-                                 "Detectado desde la nube. Entra ya a agendamiento.dian.gov.co (o mira la ventana del vigilante en tu Mac).")
+                                 "Detectado desde la nube. Entra ya a agendamiento.dian.gov.co (o mira la ventana del vigilante en tu Mac).",
+                                 foto=foto)
                             ultimo_push = time.time()
                     else:
                         log(f"Revisión {n}: trámites de otras ciudades -> {lista}")
