@@ -11,8 +11,8 @@ on:
         description: "Minutos que dura esta ejecución"
         default: "55"
       recon:
-        description: "Reconocimiento con otras ciudades (1 = sí, 0 = no)"
-        default: "0"
+        description: "Ensayo con otras ciudades (1 = sí, 0 = no)"
+        default: "1"
 
 concurrency:
   group: vigilante-dian
@@ -28,7 +28,7 @@ jobs:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       DURACION_MIN: ${{ github.event.inputs.duracion || '55' }}
-      RECON: ${{ github.event.inputs.recon || '0' }}
+      RECON: ${{ github.event.inputs.recon || '1' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
