@@ -1,0 +1,48 @@
+name: Vigilante DIAN Medellin
+
+on:
+  schedule:
+    # Lunes a sábado, cada hora de 7:00 a 17:00 hora Colombia (12:00–22:00 UTC).
+    # Cada ejecución vigila ~55 min, así que queda cubierto de 7 a. m. a 6 p. m.
+    - cron: "0 12-22 * * 1-6"
+  workflow_dispatch:
+    inputs:
+      duracion:
+        description: "Minutos que dura esta ejecución"
+        default: "55"
+      recon:
+        description: "Reconocimiento con otras ciudades (1 = sí, 0 = no)"
+        default: "1"
+
+concurrency:
+  group: vigilante-dian
+  cancel-in-progress: false
+
+jobs:
+  vigilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      TZ: America/Bogota
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      DURACION_MIN: ${{ github.event.inputs.duracion || '55' }}
+      RECON: ${{ github.event.inputs.recon || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar navegador
+        run: |
+          pip install playwright==1.48.0
+          python -m playwright install --with-deps chromium
+      - name: Vigilar
+        run: python vigilante_nube.py
+      - name: Guardar reconocimiento (sin datos personales)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: salida-${{ github.run_id }}
+          path: salida/
+          retention-days: 5
+          if-no-files-found: ignore
