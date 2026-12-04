@@ -212,26 +212,58 @@ async def seleccionar_tramite(pg, texto):
     await esperar_carga(pg)
 
 
+JS_CLIC_DIA = r"""() => {
+    const malo = /disabled|other-month|k-other|empty|inactive|outside|unavailable|prev|next/i;
+    const cand = [...document.querySelectorAll('td, td a, td span, td button, [role=gridcell], [class*=day]')].filter(e => {
+        const t = (e.innerText || '').trim();
+        if (!/^\d{1,2}$/.test(t)) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        const st = getComputedStyle(e);
+        if (st.visibility === 'hidden' || st.display === 'none' || st.pointerEvents === 'none') return false;
+        const cls = String(e.className) + ' ' + String(e.parentElement ? e.parentElement.className : '');
+        if (malo.test(cls)) return false;
+        if (e.getAttribute('aria-disabled') === 'true' || e.hasAttribute('disabled')) return false;
+        return true;
+    });
+    if (!cand.length) return null;
+    const el = cand.find(e => e.tagName !== 'TD') || cand[0];
+    el.scrollIntoView({block: 'center'});
+    for (const tipo of ['mousedown', 'mouseup', 'click']) el.dispatchEvent(new MouseEvent(tipo, {bubbles: true, cancelable: true, view: window}));
+    return el.innerText.trim();
+}"""
+
+
+async def valor_fecha(pg):
+    try:
+        campo = pg.locator("xpath=//*[normalize-space(text())='Fecha']/following::input[1]").first
+        return (await campo.input_value(timeout=3000)).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def elegir_primera_fecha(pg):
-    """Abre el calendario (si hace falta) y pulsa el primer día habilitado. Devuelve el día o None."""
+    """Abre el calendario si hace falta, pulsa el primer día habilitado y comprueba que la fecha quedó puesta."""
     await pg.get_by_text("Fecha", exact=True).locator("visible=true").first.wait_for(timeout=120_000)
     await esperar_carga(pg)
-    for intento in range(2):
-        dias = pg.locator("table td").filter(has_text=re.compile(r"^\s*\d{1,2}\s*$")).locator("visible=true")
-        n = await dias.count()
-        for i in range(n):
-            d = dias.nth(i)
-            cls = (await d.get_attribute("class") or "") + " " + (await d.evaluate("e => (e.querySelector('a,span,button')||e).className") or "")
-            if re.search(r"disabled|other-month|k-other|empty|inactive", cls, re.I):
-                continue
-            dia = (await d.inner_text()).strip()
-            await d.click()
-            await esperar_carga(pg)
-            return dia
-        if intento == 0:  # el calendario no estaba abierto: clic en el campo Fecha
-            campo = pg.locator("xpath=//*[normalize-space(text())='Fecha']/following::input[1]").first
-            await campo.click()
-            await pg.wait_for_timeout(1500)
+    campo = pg.locator("xpath=//*[normalize-space(text())='Fecha']/following::input[1]").first
+    for intento in range(4):
+        if await valor_fecha(pg):
+            return await valor_fecha(pg)
+        dia = await pg.evaluate(JS_CLIC_DIA)
+        if dia:
+            await esperar_carga(pg, 1000)
+            if await valor_fecha(pg):
+                return dia
+        # Calendario cerrado o el clic no tomó: abrirlo con el campo Fecha (o su ícono) y reintentar.
+        try:
+            await campo.click(timeout=5000)
+        except Exception:  # noqa: BLE001
+            try:
+                await campo.evaluate("e => { e.focus(); e.click(); }")
+            except Exception:  # noqa: BLE001
+                pass
+        await pg.wait_for_timeout(1500 + 500 * intento)
     return None
 
 
